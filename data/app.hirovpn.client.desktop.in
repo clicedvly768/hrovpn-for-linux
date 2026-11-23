@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=HiroVPN
+Comment=Xray VPN client for HiroVPN
+Exec=hirovpn
+Icon=app.hirovpn.client
+Terminal=false
+Type=Application
+Categories=Network;VPN;Security;
+StartupNotify=true

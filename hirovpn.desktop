@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=HiroVPN Client
+Comment=HiroVPN client powered by Xray-core, GTK4 and Libadwaita
+Exec=/home/vptr/RustroverProjects/untitled2/target/debug/hirovpn
+Icon=network-vpn
+Terminal=false
+Type=Application
+Categories=Network;VPN;Security;
+Keywords=vpn;xray;vless;hirovpn;proxy;

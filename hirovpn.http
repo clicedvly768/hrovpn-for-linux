@@ -1,0 +1,122 @@
+### ====================================================================
+### HiroVPN API Specification (JetBrains HTTP Client for RustRover)
+###
+### Note: Next-Action IDs and private credentials are parameterized via
+### http-client.env.json and http-client.private.env.json.
+### Select the 'development' environment in the top right run dropdown.
+### ====================================================================
+
+@host = https://hirovpn.com
+@email = {{email}}
+@code = {{code}}
+@subscription_token = {{subscription_token}}
+@userAgent = Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36
+
+###
+### 1. Generate Slider Puzzle Captcha
+### Returns background image (chunk 2) and piece (chunk 3) with captcha_id and piece_y
+POST {{host}}/en/login
+Next-Action: {{action_generate_captcha}}
+User-Agent: {{userAgent}}
+Content-Type: text/plain;charset=UTF-8
+
+[]
+
+> {%
+    // Capture captcha_id from response
+    const body = response.body;
+    const match = body.match(/"captcha_id":"([^"]+)"/);
+    if (match) {
+        client.global.set("captcha_id", match[1]);
+        client.log("Extracted captcha_id: " + match[1]);
+    }
+%}
+
+
+###
+### 2. Verify Slider Captcha (Submit X coordinate)
+### Sends the calculated X offset for the puzzle hole
+POST {{host}}/en/login
+Next-Action: {{action_verify_captcha}}
+User-Agent: {{userAgent}}
+Content-Type: text/plain;charset=UTF-8
+
+[{"captcha_id": "{{captcha_id}}", "x_position": 105}]
+
+
+###
+### 3. Request OTP Code (Official - with verified captcha_id)
+### Dispatches official 6-digit login code to user email
+POST {{host}}/en/login
+Next-Action: {{action_otp}}
+User-Agent: {{userAgent}}
+Content-Type: text/plain;charset=UTF-8
+
+[{"email": "{{email}}", "captcha_id": "{{captcha_id}}"}]
+
+
+###
+### 4. Request OTP Code (Analytics - direct bypass without captcha)
+### Direct call to otpAnalytics action
+POST {{host}}/en/login
+Next-Action: {{action_otp_analytics}}
+User-Agent: {{userAgent}}
+Content-Type: text/plain;charset=UTF-8
+
+[{"email": "{{email}}"}]
+
+
+###
+### 5. Sign In & Verify 6-digit OTP Code
+### Submits verification code via multipart/form-data and receives session cookies
+POST {{host}}/en/login
+Next-Action: {{action_signin}}
+User-Agent: {{userAgent}}
+Content-Type: multipart/form-data; boundary=WebAppBoundary
+
+--WebAppBoundary
+Content-Disposition: form-data; name="code"
+
+{{code}}
+--WebAppBoundary
+Content-Disposition: form-data; name="email"
+
+{{email}}
+--WebAppBoundary
+Content-Disposition: form-data; name="isHiro"
+
+
+--WebAppBoundary
+Content-Disposition: form-data; name="isOrder"
+
+
+--WebAppBoundary
+Content-Disposition: form-data; name="isAnalitics"
+
+
+--WebAppBoundary--
+
+> {%
+    // Capture session cookies
+    const setCookie = response.headers.valueOf("Set-Cookie");
+    if (setCookie) {
+        client.global.set("session_cookie", setCookie);
+        client.log("Session cookie stored");
+    }
+%}
+
+
+###
+### 6. Get Account Profile & Subscription URL
+### Retrieves the personal cabinet with downloadhiro.app subscription link
+GET {{host}}/en/account
+User-Agent: {{userAgent}}
+Cookie: {{session_cookie}}
+
+
+###
+### 7. Fetch VLESS Reality Server Nodes (Direct from HiroVPN Infrastructure)
+### Returns JSON array of all proxy nodes, ping status, and data usage headers
+GET http://downloadhiro.app/xray-subscription/{{subscription_token}}
+User-Agent: v2rayN/6.23
+Accept: application/json, text/plain, */*

@@ -1,0 +1,8 @@
+/target
+/clients
+/build
+/build-*
+/mydata
+.idea/
+http-client.private.env.json
+*.private.env.json

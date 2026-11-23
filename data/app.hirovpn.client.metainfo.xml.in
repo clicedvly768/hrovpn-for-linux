@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.hirovpn.client</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>HiroVPN</name>
+  <summary>Native GTK4 and Libadwaita client for HiroVPN powered by Xray-core</summary>
+  <description>
+    <p>
+      HiroVPN is a native Linux VPN client using Xray-core, supporting VLESS Reality,
+      subscription links, latency testing, and GNOME system proxy integration.
+    </p>
+  </description>
+  <launchable type="desktop-id">app.hirovpn.client.desktop</launchable>
+  <provides>
+    <binary>hirovpn</binary>
+  </provides>
+</component>
