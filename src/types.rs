@@ -1,28 +1,18 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
+    #[default]
     En,
     Ru,
 }
 
-impl Default for Language {
-    fn default() -> Self {
-        Language::En
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubscriptionPlan {
+    #[default]
     Legend,  // Up to 10 devices
     Premium, // Up to 5 devices
     Base,    // Up to 3 devices
-}
-
-impl Default for SubscriptionPlan {
-    fn default() -> Self {
-        SubscriptionPlan::Legend
-    }
 }
 
 impl SubscriptionPlan {
@@ -75,7 +65,7 @@ impl SubscriptionPlan {
         }
     }
 
-    pub fn to_index(&self) -> u32 {
+    pub fn to_index(self) -> u32 {
         match self {
             SubscriptionPlan::Legend => 0,
             SubscriptionPlan::Premium => 1,
@@ -196,4 +186,27 @@ pub enum VpnStatus {
     Connected,
     Disconnecting,
     Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    SubscriptionFetched(Result<SubscriptionData, String>),
+    PingUpdated { node_id: String, ping_ms: Option<u64> },
+    ConnectFinished {
+        run_id: u64,
+        node_name: String,
+        result: Result<(), String>,
+    },
+    DisconnectFinished {
+        node_switched: bool,
+    },
+    XrayCrashed {
+        run_id: u64,
+        reason: String,
+    },
+    LoggedOut,
+    LanguageChanged(Language),
+    DevicesUpdated,
+    TrayActivate,
+    TrayToggle,
 }

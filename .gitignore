@@ -3,6 +3,7 @@
 /build
 /build-*
 /mydata
+/site-hiro-vpn
 .idea/
 http-client.private.env.json
 *.private.env.json

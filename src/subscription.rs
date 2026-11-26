@@ -1,7 +1,8 @@
+use crate::logger::redact_url;
 use crate::types::{ServerNode, SubscriptionData};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use log::{info, warn};
+use log::{debug, error, info, warn};
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 use std::time::Duration;
@@ -12,16 +13,19 @@ pub async fn fetch_subscription(url: &str) -> Result<SubscriptionData, String> {
         return Err("Subscription URL is empty".to_string());
     }
 
-    info!("Requesting subscription: {}", clean_url);
-    let (body, headers) = fetch_with_fallback(&clean_url).await?;
+    let safe_url = redact_url(&clean_url);
+    info!(target: "subscription", "Fetching subscription from {}", safe_url);
 
+    let (body, headers) = fetch_with_fallback(&clean_url).await?;
     let nodes = parse_subscription_body(&body)?;
     let (upload_bytes, download_bytes, expire_timestamp) = parse_userinfo_header(&headers);
     let announce = parse_announce_header(&headers);
 
     info!(
-        "Subscription parsed successfully: {} nodes found, download: {} bytes, expire: {:?}",
+        target: "subscription",
+        "Subscription synchronized: {} servers (up={} B, down={} B, expire={:?})",
         nodes.len(),
+        upload_bytes,
         download_bytes,
         expire_timestamp
     );
@@ -39,7 +43,7 @@ pub fn sanitize_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(pos) = trimmed.find("http://").or_else(|| trimmed.find("https://")) {
         let rest = &trimmed[pos..];
-        if let Some(space_pos) = rest.find(' ') {
+        if let Some(space_pos) = rest.find(char::is_whitespace) {
             return rest[..space_pos].to_string();
         }
         return rest.to_string();
@@ -57,7 +61,12 @@ async fn fetch_with_fallback(primary_url: &str) -> Result<(String, HeaderMap), S
     match do_request(&client, primary_url).await {
         Ok(res) => return Ok(res),
         Err(err) => {
-            warn!("Primary request to {} failed: {}", primary_url, err);
+            warn!(
+                target: "subscription",
+                "Primary request to {} failed: {}",
+                redact_url(primary_url),
+                err
+            );
         }
     }
 
@@ -66,25 +75,31 @@ async fn fetch_with_fallback(primary_url: &str) -> Result<(String, HeaderMap), S
     } else if primary_url.starts_with("http://") {
         primary_url.replacen("http://", "https://", 1)
     } else {
+        error!(target: "subscription", "Unsupported URL scheme in subscription link");
         return Err("Unsupported URL protocol scheme".to_string());
     };
 
-    info!("Attempting request via fallback URL: {}", fallback_url);
+    info!(
+        target: "subscription",
+        "Retrying subscription fetch via fallback URL: {}",
+        redact_url(&fallback_url)
+    );
     do_request(&client, &fallback_url).await
 }
 
 async fn do_request(client: &reqwest::Client, url: &str) -> Result<(String, HeaderMap), String> {
+    let safe_url = redact_url(url);
     let response = client
         .get(url)
         .header("User-Agent", "v2rayN/6.23")
         .header("Accept", "application/json, text/plain, */*")
         .send()
         .await
-        .map_err(|e| format!("Network error while requesting {}: {}", url, e))?;
+        .map_err(|e| format!("Network error requesting {}: {}", safe_url, e))?;
 
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("Server returned HTTP status {}", status));
+        return Err(format!("Server returned HTTP {}", status));
     }
 
     let headers = response.headers().clone();
@@ -92,6 +107,14 @@ async fn do_request(client: &reqwest::Client, url: &str) -> Result<(String, Head
         .text()
         .await
         .map_err(|e| format!("Failed to read response body: {}", e))?;
+
+    debug!(
+        target: "subscription",
+        "Received {} bytes from {} (HTTP {})",
+        text.len(),
+        safe_url,
+        status
+    );
 
     Ok((text, headers))
 }
@@ -146,22 +169,22 @@ fn parse_announce_header(headers: &HeaderMap) -> Option<String> {
 pub fn parse_subscription_body(body: &str) -> Result<Vec<ServerNode>, String> {
     let trimmed = body.trim();
 
-    // 1. Try directly parsing as JSON
     if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
         if let Some(nodes) = parse_json_configs(json_val) {
             if !nodes.is_empty() {
+                debug!(target: "subscription", "Parsed subscription as JSON array ({} nodes)", nodes.len());
                 return Ok(nodes);
             }
         }
     }
 
-    // 2. Try decoding as base64
     if let Ok(decoded_bytes) = BASE64_STANDARD.decode(trimmed.as_bytes()) {
         if let Ok(decoded_str) = String::from_utf8(decoded_bytes) {
             let dec_trim = decoded_str.trim();
             if let Ok(json_val) = serde_json::from_str::<Value>(dec_trim) {
                 if let Some(nodes) = parse_json_configs(json_val) {
                     if !nodes.is_empty() {
+                        debug!(target: "subscription", "Parsed subscription as Base64 JSON ({} nodes)", nodes.len());
                         return Ok(nodes);
                     }
                 }
@@ -169,14 +192,15 @@ pub fn parse_subscription_body(body: &str) -> Result<Vec<ServerNode>, String> {
 
             let nodes = parse_link_list(dec_trim);
             if !nodes.is_empty() {
+                debug!(target: "subscription", "Parsed subscription as Base64 link list ({} nodes)", nodes.len());
                 return Ok(nodes);
             }
         }
     }
 
-    // 3. Try parsing as newline-separated links directly
     let nodes = parse_link_list(trimmed);
     if !nodes.is_empty() {
+        debug!(target: "subscription", "Parsed subscription as plain link list ({} nodes)", nodes.len());
         return Ok(nodes);
     }
 
@@ -205,8 +229,9 @@ fn parse_json_configs(val: Value) -> Option<Vec<ServerNode>> {
         let remarks = item
             .get("remarks")
             .and_then(|v| v.as_str())
-            .unwrap_or(&format!("Server #{}", idx + 1))
-            .to_string();
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Server #{}", idx + 1));
 
         let location = item
             .get("location")
@@ -233,12 +258,24 @@ fn parse_json_configs(val: Value) -> Option<Vec<ServerNode>> {
 fn extract_server_endpoint(config: &Value) -> (Option<String>, Option<u16>) {
     if let Some(outbounds) = config.get("outbounds").and_then(|o| o.as_array()) {
         for ob in outbounds {
-            if let Some(vnext) = ob
-                .get("settings")
-                .and_then(|s| s.get("vnext"))
-                .and_then(|v| v.as_array())
-            {
+            let settings = ob.get("settings");
+            if let Some(vnext) = settings.and_then(|s| s.get("vnext")).and_then(|v| v.as_array()) {
                 if let Some(first) = vnext.first() {
+                    let addr = first
+                        .get("address")
+                        .and_then(|a| a.as_str())
+                        .map(|s| s.to_string());
+                    let port = first
+                        .get("port")
+                        .and_then(|p| p.as_u64())
+                        .map(|p| p as u16);
+                    if addr.is_some() {
+                        return (addr, port);
+                    }
+                }
+            }
+            if let Some(servers) = settings.and_then(|s| s.get("servers")).and_then(|v| v.as_array()) {
+                if let Some(first) = servers.first() {
                     let addr = first
                         .get("address")
                         .and_then(|a| a.as_str())
@@ -266,8 +303,9 @@ fn parse_link_list(content: &str) -> Vec<ServerNode> {
         }
 
         if line.starts_with("vless://") {
-            if let Some(node) = parse_vless_uri(line, idx) {
-                nodes.push(node);
+            match parse_vless_uri(line, idx) {
+                Some(node) => nodes.push(node),
+                None => warn!(target: "subscription", "Skipped malformed vless:// entry at line {}", idx + 1),
             }
         }
     }
@@ -281,7 +319,8 @@ fn parse_vless_uri(uri: &str, index: usize) -> Option<ServerNode> {
     let uuid = parsed_url.username().to_string();
     let fragment = parsed_url
         .fragment()
-        .map(|f| urlencoding_decode(f))
+        .map(percent_decode)
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("VLESS {}", host));
 
     let pairs: std::collections::HashMap<_, _> = parsed_url.query_pairs().into_owned().collect();
@@ -357,11 +396,31 @@ fn parse_vless_uri(uri: &str, index: usize) -> Option<ServerNode> {
     })
 }
 
-fn urlencoding_decode(s: &str) -> String {
-    url::form_urlencoded::parse(s.as_bytes())
-        .map(|(k, _)| k.into_owned())
-        .collect::<Vec<_>>()
-        .join(" ")
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -379,9 +438,9 @@ mod tests {
 
     #[test]
     fn test_parse_vless_uri() {
-        let uri = "vless://41086631-c6c0-4200-b52f-36dea3898edb@1.2.3.4:8443?security=reality&sni=apple.com&pbk=123&sid=abc&type=tcp&flow=xtls-rprx-vision#Finland%20Node";
+        let uri = "vless://41086631-c6c0-4200-b52f-36dea3898edb@1.2.3.4:8443?security=reality&sni=apple.com&pbk=123&sid=abc&type=tcp&flow=xtls-rprx-vision#Finland%20%26%20Nordic";
         let node = parse_vless_uri(uri, 0).expect("failed to parse vless");
-        assert_eq!(node.name, "Finland Node");
+        assert_eq!(node.name, "Finland & Nordic");
         assert_eq!(node.server_address.as_deref(), Some("1.2.3.4"));
         assert_eq!(node.server_port, Some(8443));
     }

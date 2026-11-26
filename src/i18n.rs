@@ -529,64 +529,64 @@ impl Tr {
 
     pub fn login_desc(&self) -> &'static str {
         match self.lang {
-            Language::En => "Enter your email to receive a 6-digit one-time code to sign in",
-            Language::Ru => "Введите ваш email для получения 6-значного кода подтверждения",
+            Language::En => "Sign in via your browser on hirovpn.com, then copy and paste your subscription link below",
+            Language::Ru => "Войдите через браузер на hirovpn.com, затем скопируйте и вставьте ссылку подписки ниже",
         }
     }
 
-    pub fn email_label(&self) -> &'static str {
+    pub fn browser_login_row(&self) -> &'static str {
         match self.lang {
-            Language::En => "Email Address",
-            Language::Ru => "Email адрес",
+            Language::En => "Sign in on HiroVPN Website",
+            Language::Ru => "Войти на сайте HiroVPN",
         }
     }
 
-    pub fn send_code_row(&self) -> &'static str {
+    pub fn browser_login_subtitle(&self) -> &'static str {
         match self.lang {
-            Language::En => "Send Confirmation Code",
-            Language::Ru => "Отправить код подтверждения",
+            Language::En => "Opens hirovpn.com/en/login in your default browser",
+            Language::Ru => "Откроет hirovpn.com/en/login в вашем браузере",
         }
     }
 
-    pub fn send_code_subtitle(&self) -> &'static str {
+    pub fn btn_open_browser(&self) -> &'static str {
         match self.lang {
-            Language::En => "A 6-digit code will be sent to your email (check Spam folder)",
-            Language::Ru => "Код придет на указанную почту (проверьте папку Спам)",
+            Language::En => "Open Browser",
+            Language::Ru => "Открыть",
         }
     }
 
-    pub fn btn_get_code(&self) -> &'static str {
+    pub fn browser_account_row(&self) -> &'static str {
         match self.lang {
-            Language::En => "Get Code",
-            Language::Ru => "Получить код",
+            Language::En => "Open Account Dashboard",
+            Language::Ru => "Личный кабинет HiroVPN",
         }
     }
 
-    pub fn otp_code_label(&self) -> &'static str {
+    pub fn browser_account_subtitle(&self) -> &'static str {
         match self.lang {
-            Language::En => "Confirmation Code (6 digits)",
-            Language::Ru => "Код из письма (6 цифр)",
+            Language::En => "Copy your personal Xray subscription URL from your account",
+            Language::Ru => "Скопируйте персональную ссылку подписки Xray из кабинета",
         }
     }
 
-    pub fn verify_login_row(&self) -> &'static str {
+    pub fn tooltip_paste_sub(&self) -> &'static str {
         match self.lang {
-            Language::En => "Verify and Sign In",
-            Language::Ru => "Подтвердить и войти",
+            Language::En => "Paste subscription link from clipboard",
+            Language::Ru => "Вставить ссылку подписки из буфера обмена",
         }
     }
 
-    pub fn verify_login_subtitle(&self) -> &'static str {
+    pub fn toast_browser_opened(&self) -> &'static str {
         match self.lang {
-            Language::En => "Complete sign-in and synchronize your subscription servers",
-            Language::Ru => "Завершить авторизацию и синхронизировать серверы",
+            Language::En => "Browser opened. Sign in and copy your subscription link.",
+            Language::Ru => "Браузер открыт. Войдите и скопируйте ссылку подписки.",
         }
     }
 
-    pub fn btn_sign_in(&self) -> &'static str {
+    pub fn toast_clipboard_no_link(&self) -> &'static str {
         match self.lang {
-            Language::En => "Sign In",
-            Language::Ru => "Войти",
+            Language::En => "No subscription URL found in clipboard",
+            Language::Ru => "В буфере обмена не найдена ссылка подписки",
         }
     }
 
@@ -759,55 +759,6 @@ impl Tr {
         match self.lang {
             Language::En => format!("Update error: {}", err),
             Language::Ru => format!("Ошибка обновления: {}", err),
-        }
-    }
-
-    pub fn toast_enter_email(&self) -> &'static str {
-        match self.lang {
-            Language::En => "Please enter your email",
-            Language::Ru => "Введите ваш email",
-        }
-    }
-
-    pub fn toast_sending_code(&self) -> &'static str {
-        match self.lang {
-            Language::En => "Sending confirmation code...",
-            Language::Ru => "Отправка кода на email...",
-        }
-    }
-
-    pub fn toast_code_sent(&self) -> &'static str {
-        match self.lang {
-            Language::En => "Code sent! Check your inbox and spam folder",
-            Language::Ru => "Код отправлен! Проверьте входящие и папку Спам",
-        }
-    }
-
-    pub fn toast_enter_code(&self) -> &'static str {
-        match self.lang {
-            Language::En => "Please enter the code from the email",
-            Language::Ru => "Введите код из письма",
-        }
-    }
-
-    pub fn toast_verifying_code(&self) -> &'static str {
-        match self.lang {
-            Language::En => "Verifying code...",
-            Language::Ru => "Проверка кода...",
-        }
-    }
-
-    pub fn toast_welcome(&self, email: &str) -> String {
-        match self.lang {
-            Language::En => format!("Welcome, {}!", email),
-            Language::Ru => format!("Добро пожаловать, {}!", email),
-        }
-    }
-
-    pub fn toast_login_error(&self, err: &str) -> String {
-        match self.lang {
-            Language::En => format!("Login error: {}", err),
-            Language::Ru => format!("Ошибка входа: {}", err),
         }
     }
 

@@ -1,42 +1,202 @@
-use crate::auth::{send_otp_code, verify_otp_code};
-use crate::i18n::Tr;
+use crate::auth::{extract_subscription_from_text, open_in_browser, HIROVPN_ACCOUNT_URL, HIROVPN_LOGIN_URL};
+use crate::i18n::{format_bytes, Tr};
+use crate::logger::MAX_UI_LOG_LINES;
 use crate::ping::ping_server;
 use crate::settings::{load_settings, save_settings};
 use crate::subscription::fetch_subscription;
 use crate::system_proxy::{disable_system_proxy, set_system_proxy};
 use crate::tray::TrayManager;
-use crate::types::{AppConfig, Language, ServerNode, SubscriptionData, SubscriptionPlan, VpnStatus};
-use gtk4::gio;
+use crate::types::{
+    AppConfig, DeviceItem, Language, ServerNode, SubscriptionData, SubscriptionPlan, UiEvent,
+    VpnStatus,
+};
 use crate::xray::XrayManager;
 use adw::prelude::*;
-use log::{error, info};
+use gtk4::gio;
+use log::{debug, error, info, warn};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-
-pub enum UiEvent {
-    Log(String),
-    SubscriptionFetched(Result<SubscriptionData, String>),
-    PingUpdated { node_id: String, ping_ms: Option<u64> },
-    VpnStatusChanged(VpnStatus),
-    OtpSent(Result<(), String>),
-    OtpVerified {
-        result: Result<(String, Option<String>), String>,
-        email: String,
-    },
-    LoggedOut,
-    LanguageChanged(Language),
-    DevicesUpdated,
-}
 
 struct AppState {
     config: AppConfig,
     servers: Vec<ServerNode>,
     status: VpnStatus,
+    active_run_id: Option<u64>,
     xray: XrayManager,
     selected_node: Option<ServerNode>,
     sub_data: Option<SubscriptionData>,
     tray: TrayManager,
+    is_fetching_sub: bool,
+    pending_pings: usize,
+}
+
+#[derive(Clone)]
+struct StatusWidgets {
+    app: adw::Application,
+    status_badge: gtk4::Label,
+    hero_icon: gtk4::Image,
+    hero_status_title: gtk4::Label,
+    hero_status_desc: gtk4::Label,
+    connect_spinner: gtk4::Spinner,
+    connect_btn_label: gtk4::Label,
+    connect_btn: gtk4::Button,
+}
+
+fn render_status_ui(
+    status: &VpnStatus,
+    selected_node_name: Option<&str>,
+    tr: &Tr,
+    w: &StatusWidgets,
+    tray: &TrayManager,
+) {
+    let srv_name = selected_node_name.unwrap_or("Server");
+    match status {
+        VpnStatus::Disconnected => {
+            tray.set_status(false);
+            w.status_badge.set_label(tr.status_disconnected());
+            w.status_badge.set_css_classes(&["caption", "dim-label"]);
+
+            w.hero_icon
+                .set_icon_name(Some("app.hirovpn.client-disconnected-symbolic"));
+            w.hero_icon.set_css_classes(&["error"]);
+
+            w.hero_status_title.set_label(tr.hero_ready());
+            w.hero_status_desc.set_label(tr.hero_ready_desc());
+
+            w.connect_spinner.set_visible(false);
+            w.connect_spinner.set_spinning(false);
+
+            w.connect_btn_label.set_label(tr.btn_connect());
+            w.connect_btn
+                .set_css_classes(&["pill", "suggested-action"]);
+            w.connect_btn.set_sensitive(true);
+        }
+        VpnStatus::Connecting => {
+            w.status_badge.set_label(tr.status_connecting());
+            w.status_badge.set_css_classes(&["caption", "accent"]);
+
+            w.hero_status_title.set_label(tr.hero_connecting());
+            w.hero_status_desc.set_label(tr.hero_connecting_desc());
+
+            w.connect_spinner.set_visible(true);
+            w.connect_spinner.set_spinning(true);
+
+            w.connect_btn_label.set_label(tr.status_connecting());
+            w.connect_btn.set_sensitive(false);
+        }
+        VpnStatus::Connected => {
+            tray.set_status(true);
+            w.status_badge.set_label(tr.status_connected());
+            w.status_badge.set_css_classes(&["caption", "success"]);
+
+            w.hero_icon
+                .set_icon_name(Some("app.hirovpn.client-connected-symbolic"));
+            w.hero_icon.set_css_classes(&["success"]);
+
+            w.hero_status_title.set_label(tr.hero_connected());
+            w.hero_status_desc
+                .set_label(&tr.hero_connected_desc(srv_name));
+
+            w.connect_spinner.set_visible(false);
+            w.connect_spinner.set_spinning(false);
+
+            w.connect_btn_label.set_label(tr.btn_disconnect());
+            w.connect_btn
+                .set_css_classes(&["pill", "destructive-action"]);
+            w.connect_btn.set_sensitive(true);
+        }
+        VpnStatus::Disconnecting => {
+            w.status_badge.set_label(tr.status_disconnecting());
+            w.status_badge.set_css_classes(&["caption", "dim-label"]);
+
+            w.connect_spinner.set_visible(true);
+            w.connect_spinner.set_spinning(true);
+
+            w.connect_btn_label.set_label(tr.status_disconnecting());
+            w.connect_btn.set_sensitive(false);
+        }
+        VpnStatus::Error(err) => {
+            tray.set_status(false);
+            w.status_badge.set_label(tr.status_error());
+            w.status_badge.set_css_classes(&["caption", "error"]);
+
+            w.hero_icon
+                .set_icon_name(Some("app.hirovpn.client-disconnected-symbolic"));
+            w.hero_icon.set_css_classes(&["error"]);
+
+            w.hero_status_title.set_label(tr.hero_failed());
+            w.hero_status_desc.set_label(err);
+
+            w.connect_spinner.set_visible(false);
+            w.connect_spinner.set_spinning(false);
+
+            w.connect_btn_label.set_label(tr.btn_retry());
+            w.connect_btn
+                .set_css_classes(&["pill", "suggested-action"]);
+            w.connect_btn.set_sensitive(true);
+        }
+    }
+}
+
+fn transition_vpn_status(
+    state: &Rc<RefCell<AppState>>,
+    new_status: VpnStatus,
+    w: &StatusWidgets,
+) {
+    let (prev_status, lang, srv_name) = {
+        let mut st = state.borrow_mut();
+        let prev = st.status.clone();
+        st.status = new_status.clone();
+        let srv = st.selected_node.as_ref().map(|n| n.name.clone());
+        (prev, st.config.language, srv)
+    };
+
+    let tr = Tr::new(lang);
+    {
+        let st = state.borrow();
+        render_status_ui(&new_status, srv_name.as_deref(), &tr, w, &st.tray);
+    }
+
+    if prev_status == new_status {
+        return;
+    }
+
+    // Send desktop notifications strictly on real state transitions
+    match &new_status {
+        VpnStatus::Connected => {
+            let notif = gio::Notification::new(tr.notif_connected_title());
+            notif.set_body(Some(
+                &tr.notif_connected_body(srv_name.as_deref().unwrap_or("Server")),
+            ));
+            let icon = gio::ThemedIcon::new("app.hirovpn.client-connected-symbolic");
+            notif.set_icon(&icon);
+            w.app
+                .send_notification(Some("hirovpn-connection-status"), &notif);
+        }
+        VpnStatus::Disconnected => {
+            if matches!(
+                prev_status,
+                VpnStatus::Connected | VpnStatus::Disconnecting
+            ) {
+                let notif = gio::Notification::new(tr.notif_disconnected_title());
+                notif.set_body(Some(tr.notif_disconnected_body()));
+                let icon = gio::ThemedIcon::new("app.hirovpn.client-disconnected-symbolic");
+                notif.set_icon(&icon);
+                w.app
+                    .send_notification(Some("hirovpn-connection-status"), &notif);
+            }
+        }
+        VpnStatus::Error(err) => {
+            let notif = gio::Notification::new(tr.notif_error_title());
+            notif.set_body(Some(err));
+            let icon = gio::ThemedIcon::new("app.hirovpn.client-disconnected-symbolic");
+            notif.set_icon(&icon);
+            w.app
+                .send_notification(Some("hirovpn-connection-status"), &notif);
+        }
+        VpnStatus::Connecting | VpnStatus::Disconnecting => {}
+    }
 }
 
 #[allow(deprecated)]
@@ -44,33 +204,26 @@ pub fn build_ui(app: &adw::Application) {
     let (event_tx, event_rx) = async_channel::unbounded::<UiEvent>();
     let (log_tx, log_rx) = async_channel::unbounded::<String>();
 
-    {
-        let event_tx_clone = event_tx.clone();
-        glib::spawn_future_local(async move {
-            while let Ok(line) = log_rx.recv().await {
-                let _ = event_tx_clone.send(UiEvent::Log(line)).await;
-            }
-        });
-    }
-
     let initial_config = load_settings();
     let current_lang = initial_config.language;
 
-    let tray = TrayManager::new();
+    let tray = TrayManager::new(Some(event_tx.clone()));
     tray.set_status(false);
 
     let state = Rc::new(RefCell::new(AppState {
         config: initial_config,
         servers: Vec::new(),
         status: VpnStatus::Disconnected,
-        xray: XrayManager::new(Some(log_tx.clone())),
+        active_run_id: None,
+        xray: XrayManager::new(Some(event_tx.clone())),
         selected_node: None,
         sub_data: None,
         tray,
+        is_fetching_sub: false,
+        pending_pings: 0,
     }));
 
     let toast_overlay = adw::ToastOverlay::new();
-
     let tr = Tr::new(current_lang);
 
     let window = adw::ApplicationWindow::builder()
@@ -99,7 +252,6 @@ pub fn build_ui(app: &adw::Application) {
         .build();
     header_bar.pack_start(&status_badge);
 
-    // Language switcher button in header bar
     let lang_btn = gtk4::Button::builder()
         .label(tr.lang_switch_btn())
         .tooltip_text(tr.lang_switch_tooltip())
@@ -115,9 +267,7 @@ pub fn build_ui(app: &adw::Application) {
     view_stack.set_vexpand(true);
     root_box.append(&view_stack);
 
-    let switcher_bar = adw::ViewSwitcherBar::builder()
-        .stack(&view_stack)
-        .build();
+    let switcher_bar = adw::ViewSwitcherBar::builder().stack(&view_stack).build();
     root_box.append(&switcher_bar);
 
     // ==========================================
@@ -141,9 +291,7 @@ pub fn build_ui(app: &adw::Application) {
     dashboard_scroll.set_child(Some(&dashboard_clamp));
 
     // Hero Connection Card
-    let hero_frame = gtk4::Frame::builder()
-        .css_classes(["card"])
-        .build();
+    let hero_frame = gtk4::Frame::builder().css_classes(["card"]).build();
     let hero_box = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(14)
@@ -155,9 +303,9 @@ pub fn build_ui(app: &adw::Application) {
         .build();
 
     let hero_icon = gtk4::Image::builder()
-        .icon_name("network-vpn-symbolic")
+        .icon_name("app.hirovpn.client-disconnected-symbolic")
         .pixel_size(72)
-        .css_classes(["accent"])
+        .css_classes(["error"])
         .build();
     hero_box.append(&hero_icon);
 
@@ -202,6 +350,17 @@ pub fn build_ui(app: &adw::Application) {
 
     hero_frame.set_child(Some(&hero_box));
     dashboard_box.append(&hero_frame);
+
+    let status_widgets = StatusWidgets {
+        app: app.clone(),
+        status_badge: status_badge.clone(),
+        hero_icon: hero_icon.clone(),
+        hero_status_title: hero_status_title.clone(),
+        hero_status_desc: hero_status_desc.clone(),
+        connect_spinner: connect_spinner.clone(),
+        connect_btn_label: connect_btn_label.clone(),
+        connect_btn: connect_btn.clone(),
+    };
 
     // Active Server Card
     let active_server_group = adw::PreferencesGroup::builder()
@@ -347,7 +506,6 @@ pub fn build_ui(app: &adw::Application) {
     account_clamp.set_child(Some(&account_box));
     account_scroll.set_child(Some(&account_clamp));
 
-    // Profile card when logged in
     let profile_frame = gtk4::Frame::builder()
         .css_classes(["card"])
         .visible(state.borrow().config.is_authenticated)
@@ -376,7 +534,14 @@ pub fn build_ui(app: &adw::Application) {
         .hexpand(true)
         .build();
     let profile_email_lbl = gtk4::Label::builder()
-        .label(state.borrow().config.auth_email.as_deref().unwrap_or("User"))
+        .label(
+            state
+                .borrow()
+                .config
+                .auth_email
+                .as_deref()
+                .unwrap_or("User"),
+        )
         .css_classes(["title-2"])
         .halign(gtk4::Align::Start)
         .build();
@@ -400,7 +565,7 @@ pub fn build_ui(app: &adw::Application) {
     profile_frame.set_child(Some(&profile_box));
     account_box.append(&profile_frame);
 
-    // Subscription Plan Group (with up to 10 devices limit)
+    // Subscription Plan Group
     let plan_group = adw::PreferencesGroup::builder()
         .title(tr.plans_section_title())
         .description(tr.plans_section_desc())
@@ -431,7 +596,13 @@ pub fn build_ui(app: &adw::Application) {
     plan_combo.add_prefix(&plan_icon);
 
     let plan_features_row = adw::ActionRow::builder()
-        .title(state.borrow().config.plan.features(state.borrow().config.language))
+        .title(
+            state
+                .borrow()
+                .config
+                .plan
+                .features(state.borrow().config.language),
+        )
         .css_classes(["caption", "dim-label"])
         .build();
 
@@ -439,36 +610,41 @@ pub fn build_ui(app: &adw::Application) {
     plan_group.add(&plan_features_row);
     account_box.append(&plan_group);
 
-    let state_plan = state.clone();
-    let event_tx_plan = event_tx.clone();
-    let toast_plan = toast_overlay.clone();
-    let plan_features_row_clone = plan_features_row.clone();
-    plan_combo.connect_selected_notify(move |combo| {
-        let sel = combo.selected();
-        let new_plan = SubscriptionPlan::from_index(sel);
-        if new_plan == state_plan.borrow().config.plan {
-            return;
-        }
-        let new_max = new_plan.max_devices();
-        {
-            let mut st = state_plan.borrow_mut();
-            st.config.plan = new_plan;
-            st.config.max_devices = new_max;
-            save_settings(&st.config);
-        }
-        let lang = state_plan.borrow().config.language;
-        let tr_curr = Tr::new(lang);
-        plan_features_row_clone.set_title(new_plan.features(lang));
-        let plan_title = new_plan.name(lang);
-        toast_plan.add_toast(adw::Toast::new(&tr_curr.plan_updated_toast(plan_title, new_max)));
-        let _ = event_tx_plan.send_blocking(UiEvent::DevicesUpdated);
-        let _ = event_tx_plan.send_blocking(UiEvent::Log(format!(
-            "[INFO] Subscription plan updated to {:?} (Max devices: {})",
-            new_plan, new_max
-        )));
-    });
+    {
+        let state_plan = state.clone();
+        let event_tx_plan = event_tx.clone();
+        let toast_plan = toast_overlay.clone();
+        let plan_features_row_clone = plan_features_row.clone();
+        plan_combo.connect_selected_notify(move |combo| {
+            let sel = combo.selected();
+            let new_plan = SubscriptionPlan::from_index(sel);
+            if new_plan == state_plan.borrow().config.plan {
+                return;
+            }
+            let new_max = new_plan.max_devices();
+            {
+                let mut st = state_plan.borrow_mut();
+                st.config.plan = new_plan;
+                st.config.max_devices = new_max;
+                save_settings(&st.config);
+            }
+            let lang = state_plan.borrow().config.language;
+            let tr_curr = Tr::new(lang);
+            plan_features_row_clone.set_title(new_plan.features(lang));
+            let plan_title = new_plan.name(lang);
+            toast_plan.add_toast(adw::Toast::new(
+                &tr_curr.plan_updated_toast(plan_title, new_max),
+            ));
+            let _ = event_tx_plan.send_blocking(UiEvent::DevicesUpdated);
+            info!(
+                target: "ui",
+                "Subscription plan updated to {:?} (max devices: {})",
+                new_plan, new_max
+            );
+        });
+    }
 
-    // Active Account Devices with Add/Remove
+    // Active Account Devices
     let account_devices_group = adw::PreferencesGroup::builder()
         .title(tr.devices_section())
         .description(tr.devices_count_desc(state.borrow().config.max_devices))
@@ -480,7 +656,11 @@ pub fn build_ui(app: &adw::Application) {
             state.borrow().config.max_devices,
         ))
         .subtitle(tr.plan_limit_subtitle(
-            state.borrow().config.plan.name(state.borrow().config.language),
+            state
+                .borrow()
+                .config
+                .plan
+                .name(state.borrow().config.language),
             state.borrow().config.max_devices,
         ))
         .build();
@@ -572,6 +752,7 @@ pub fn build_ui(app: &adw::Application) {
                         }
                         let tr_del = Tr::new(state_del.borrow().config.language);
                         toast_del.add_toast(adw::Toast::new(&tr_del.device_removed_toast(&dev_name)));
+                        info!(target: "ui", "Removed authorized device: {}", dev_name);
                         let _ = event_tx_del.send_blocking(UiEvent::DevicesUpdated);
                     });
 
@@ -587,41 +768,63 @@ pub fn build_ui(app: &adw::Application) {
     rebuild_device_rows();
     account_box.append(&account_devices_group);
 
-    // Supported Platforms from HiroVPN site
+    // Supported Platforms
     let platforms_group = adw::PreferencesGroup::builder()
         .title(tr.platforms_title())
         .description(tr.platforms_desc())
         .build();
 
-    let p_linux = adw::ActionRow::builder().title("Linux").subtitle(tr.platform_linux_sub()).build();
+    let p_linux = adw::ActionRow::builder()
+        .title("Linux")
+        .subtitle(tr.platform_linux_sub())
+        .build();
     p_linux.add_prefix(&gtk4::Image::from_icon_name("computer-symbolic"));
     platforms_group.add(&p_linux);
 
-    let p_android = adw::ActionRow::builder().title("Android").subtitle(tr.platform_android_sub()).build();
+    let p_android = adw::ActionRow::builder()
+        .title("Android")
+        .subtitle(tr.platform_android_sub())
+        .build();
     p_android.add_prefix(&gtk4::Image::from_icon_name("phone-symbolic"));
     platforms_group.add(&p_android);
 
-    let p_ios = adw::ActionRow::builder().title("iOS").subtitle(tr.platform_ios_sub()).build();
+    let p_ios = adw::ActionRow::builder()
+        .title("iOS")
+        .subtitle(tr.platform_ios_sub())
+        .build();
     p_ios.add_prefix(&gtk4::Image::from_icon_name("phone-symbolic"));
     platforms_group.add(&p_ios);
 
-    let p_win = adw::ActionRow::builder().title("Windows").subtitle(tr.platform_windows_sub()).build();
+    let p_win = adw::ActionRow::builder()
+        .title("Windows")
+        .subtitle(tr.platform_windows_sub())
+        .build();
     p_win.add_prefix(&gtk4::Image::from_icon_name("computer-symbolic"));
     platforms_group.add(&p_win);
 
-    let p_mac = adw::ActionRow::builder().title("Mac OS").subtitle(tr.platform_mac_sub()).build();
+    let p_mac = adw::ActionRow::builder()
+        .title("Mac OS")
+        .subtitle(tr.platform_mac_sub())
+        .build();
     p_mac.add_prefix(&gtk4::Image::from_icon_name("laptop-symbolic"));
     platforms_group.add(&p_mac);
 
-    let p_tv = adw::ActionRow::builder().title("Android TV").subtitle(tr.platform_android_tv_sub()).build();
+    let p_tv = adw::ActionRow::builder()
+        .title("Android TV")
+        .subtitle(tr.platform_android_tv_sub())
+        .build();
     p_tv.add_prefix(&gtk4::Image::from_icon_name("tv-symbolic"));
     platforms_group.add(&p_tv);
 
-    let p_appletv = adw::ActionRow::builder().title("Apple TV").subtitle(tr.platform_apple_tv_sub()).build();
+    let p_appletv = adw::ActionRow::builder()
+        .title("Apple TV")
+        .subtitle(tr.platform_apple_tv_sub())
+        .build();
     p_appletv.add_prefix(&gtk4::Image::from_icon_name("tv-symbolic"));
     platforms_group.add(&p_appletv);
 
     account_box.append(&platforms_group);
+
     add_device_btn.connect_clicked({
         let state = state.clone();
         let window = window.clone();
@@ -656,7 +859,15 @@ pub fn build_ui(app: &adw::Application) {
                 .tooltip_text(tr_curr.device_name_placeholder())
                 .build();
 
-            let platform_strings = ["Android", "iOS", "Windows", "Mac OS", "Linux", "Android TV", "Apple TV"];
+            let platform_strings = [
+                "Android",
+                "iOS",
+                "Windows",
+                "Mac OS",
+                "Linux",
+                "Android TV",
+                "Apple TV",
+            ];
             let platform_model = gtk4::StringList::new(&platform_strings);
             let platform_row = adw::ComboRow::builder()
                 .title(tr_curr.platform_label())
@@ -680,7 +891,10 @@ pub fn build_ui(app: &adw::Application) {
             dialog.connect_response(None, move |_, response| {
                 if response == "add" {
                     let sel_idx = platform_row.selected() as usize;
-                    let platform = platform_strings.get(sel_idx).unwrap_or(&"Android").to_string();
+                    let platform = platform_strings
+                        .get(sel_idx)
+                        .unwrap_or(&"Android")
+                        .to_string();
                     let raw_name = name_entry.text().to_string();
                     let name = if raw_name.trim().is_empty() {
                         format!("{} Device", platform)
@@ -688,8 +902,15 @@ pub fn build_ui(app: &adw::Application) {
                         raw_name.trim().to_string()
                     };
 
-                    let new_dev = crate::types::DeviceItem {
-                        id: format!("dev_{}_{}", platform.to_lowercase().replace(' ', "_"), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
+                    let new_dev = DeviceItem {
+                        id: format!(
+                            "dev_{}_{}",
+                            platform.to_lowercase().replace(' ', "_"),
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0)
+                        ),
                         name: name.clone(),
                         platform,
                         is_current: false,
@@ -706,7 +927,7 @@ pub fn build_ui(app: &adw::Application) {
                     let tr_inner_res = Tr::new(state_inner.borrow().config.language);
                     toast_inner.add_toast(adw::Toast::new(&tr_inner_res.device_added_toast(&name)));
                     let _ = event_tx_inner.send_blocking(UiEvent::DevicesUpdated);
-                    let _ = event_tx_inner.send_blocking(UiEvent::Log(format!("[INFO] Added new authorized device: {}", name)));
+                    info!(target: "ui", "Added authorized device: {}", name);
                 }
             });
 
@@ -714,73 +935,43 @@ pub fn build_ui(app: &adw::Application) {
         }
     });
 
-
-    // Login Form Group
+    // Browser Sign-In Group
     let login_group = adw::PreferencesGroup::builder()
         .title(tr.account_title())
         .description(tr.login_desc())
         .visible(!state.borrow().config.is_authenticated)
         .build();
 
-    let email_entry = adw::EntryRow::builder()
-        .title(tr.email_label())
-        .text("")
-        .build();
-    login_group.add(&email_entry);
-
-    let send_otp_row = adw::ActionRow::builder()
-        .title(tr.send_code_row())
-        .subtitle(tr.send_code_subtitle())
+    let browser_login_icon = gtk4::Image::from_icon_name("web-browser-symbolic");
+    let browser_login_row = adw::ActionRow::builder()
+        .title(tr.browser_login_row())
+        .subtitle(tr.browser_login_subtitle())
         .activatable(true)
         .build();
-    let send_otp_spinner = gtk4::Spinner::builder()
-        .spinning(false)
-        .visible(false)
-        .build();
-    let send_otp_btn = gtk4::Button::builder()
-        .label(tr.btn_get_code())
+    browser_login_row.add_prefix(&browser_login_icon);
+    let open_login_btn = gtk4::Button::builder()
+        .label(tr.btn_open_browser())
+        .icon_name("external-link-symbolic")
         .css_classes(["suggested-action"])
         .valign(gtk4::Align::Center)
         .build();
-    let send_otp_box = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    send_otp_box.append(&send_otp_spinner);
-    send_otp_box.append(&send_otp_btn);
-    send_otp_row.add_suffix(&send_otp_box);
-    login_group.add(&send_otp_row);
+    browser_login_row.add_suffix(&open_login_btn);
+    login_group.add(&browser_login_row);
 
-    // Code input row
-    let code_entry = adw::EntryRow::builder()
-        .title(tr.otp_code_label())
-        .visible(false)
-        .build();
-    login_group.add(&code_entry);
-
-    let verify_code_row = adw::ActionRow::builder()
-        .title(tr.verify_login_row())
-        .subtitle(tr.verify_login_subtitle())
-        .visible(false)
+    let browser_account_icon = gtk4::Image::from_icon_name("avatar-default-symbolic");
+    let browser_account_row = adw::ActionRow::builder()
+        .title(tr.browser_account_row())
+        .subtitle(tr.browser_account_subtitle())
         .activatable(true)
         .build();
-    let verify_spinner = gtk4::Spinner::builder()
-        .spinning(false)
-        .visible(false)
-        .build();
-    let verify_btn = gtk4::Button::builder()
-        .label(tr.btn_sign_in())
-        .css_classes(["suggested-action"])
+    browser_account_row.add_prefix(&browser_account_icon);
+    let open_account_btn = gtk4::Button::builder()
+        .label(tr.btn_open_browser())
+        .icon_name("external-link-symbolic")
         .valign(gtk4::Align::Center)
         .build();
-    let verify_box = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    verify_box.append(&verify_spinner);
-    verify_box.append(&verify_btn);
-    verify_code_row.add_suffix(&verify_box);
-    login_group.add(&verify_code_row);
+    browser_account_row.add_suffix(&open_account_btn);
+    login_group.add(&browser_account_row);
 
     account_box.append(&login_group);
 
@@ -795,6 +986,13 @@ pub fn build_ui(app: &adw::Application) {
         .text(&state.borrow().config.subscription_url)
         .show_apply_button(true)
         .build();
+    let paste_sub_btn = gtk4::Button::builder()
+        .icon_name("edit-paste-symbolic")
+        .tooltip_text(tr.tooltip_paste_sub())
+        .css_classes(["flat"])
+        .valign(gtk4::Align::Center)
+        .build();
+    sub_entry_row.add_suffix(&paste_sub_btn);
     sub_pref_group.add(&sub_entry_row);
 
     let fetch_sub_icon = gtk4::Image::from_icon_name("folder-download-symbolic");
@@ -816,7 +1014,7 @@ pub fn build_ui(app: &adw::Application) {
     let sub_status_icon = gtk4::Image::from_icon_name("dialog-information-symbolic");
     let sub_status_row = adw::ActionRow::builder()
         .title(tr.subscription_status_title())
-        .subtitle("Loading...")
+        .subtitle(tr.total_servers(0))
         .build();
     sub_status_row.add_prefix(&sub_status_icon);
     sub_pref_group.add(&sub_status_row);
@@ -861,9 +1059,7 @@ pub fn build_ui(app: &adw::Application) {
     logs_top_box.append(&clear_logs_btn);
     logs_box.append(&logs_top_box);
 
-    let logs_scroll = gtk4::ScrolledWindow::builder()
-        .vexpand(true)
-        .build();
+    let logs_scroll = gtk4::ScrolledWindow::builder().vexpand(true).build();
     let logs_text_view = gtk4::TextView::builder()
         .editable(false)
         .monospace(true)
@@ -875,44 +1071,173 @@ pub fn build_ui(app: &adw::Application) {
         .bottom_margin(8)
         .build();
     let logs_buffer = logs_text_view.buffer();
+    let logs_end_mark = logs_buffer.create_mark(Some("log_end"), &logs_buffer.end_iter(), false);
     logs_scroll.set_child(Some(&logs_text_view));
     logs_box.append(&logs_scroll);
 
     let page_logs = view_stack.add_titled(&logs_box, Some("logs"), tr.tab_logs());
     page_logs.set_icon_name(Some("utilities-terminal-symbolic"));
 
-    // Initial English log line
+    // Attach unified logger to GTK Logs tab and stream incoming lines with auto-scroll & capping
+    crate::logger::attach_ui_sender(log_tx);
     {
-        let mut end = logs_buffer.end_iter();
-        logs_buffer.insert(&mut end, "[INFO] HiroVPN client initialized successfully (GTK4 + Libadwaita).\n");
-        logs_buffer.insert(&mut end, &format!("[INFO] Config loaded. Language: {:?}\n", current_lang));
+        let logs_buffer = logs_buffer.clone();
+        let logs_text_view = logs_text_view.clone();
+        let logs_scroll = logs_scroll.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(line) = log_rx.recv().await {
+                let vadj = logs_scroll.vadjustment();
+                let at_bottom = vadj.value() + vadj.page_size() >= vadj.upper() - 48.0
+                    || vadj.upper() <= vadj.page_size();
+
+                let mut end = logs_buffer.end_iter();
+                logs_buffer.insert(&mut end, &line);
+                logs_buffer.insert(&mut end, "\n");
+
+                let total_lines = logs_buffer.line_count();
+                if total_lines > MAX_UI_LOG_LINES {
+                    let excess = total_lines - MAX_UI_LOG_LINES;
+                    let mut start = logs_buffer.start_iter();
+                    if let Some(mut cut) = logs_buffer.iter_at_line(excess) {
+                        logs_buffer.delete(&mut start, &mut cut);
+                    }
+                }
+
+                if at_bottom {
+                    let end_iter = logs_buffer.end_iter();
+                    logs_buffer.move_mark(&logs_end_mark, &end_iter);
+                    logs_text_view.scroll_mark_onscreen(&logs_end_mark);
+                }
+            }
+        });
     }
+
+    // ==========================================
+    // SHARED ACTIONS (VPN CONNECT / DISCONNECT)
+    // ==========================================
+    let start_disconnect_action: Rc<dyn Fn(bool)> = Rc::new({
+        let state = state.clone();
+        let event_tx = event_tx.clone();
+        let status_widgets = status_widgets.clone();
+
+        move |node_switched: bool| {
+            let current = state.borrow().status.clone();
+            if !matches!(current, VpnStatus::Connected | VpnStatus::Connecting) {
+                return;
+            }
+            info!(target: "ui", "Disconnecting VPN (node_switched={})", node_switched);
+            transition_vpn_status(&state, VpnStatus::Disconnecting, &status_widgets);
+
+            let xray = state.borrow().xray.clone();
+            let disable_proxy = state.borrow().config.enable_system_proxy;
+            let event_tx = event_tx.clone();
+
+            crate::tokio_rt().spawn_blocking(move || {
+                xray.stop();
+                if disable_proxy {
+                    let _ = disable_system_proxy();
+                }
+                let _ = event_tx.send_blocking(UiEvent::DisconnectFinished { node_switched });
+            });
+        }
+    });
+
+    let toggle_vpn_action: Rc<dyn Fn()> = Rc::new({
+        let state = state.clone();
+        let event_tx = event_tx.clone();
+        let toast_overlay = toast_overlay.clone();
+        let status_widgets = status_widgets.clone();
+        let start_disconnect = start_disconnect_action.clone();
+
+        move || {
+            let current_status = state.borrow().status.clone();
+            let tr_curr = Tr::new(state.borrow().config.language);
+
+            match current_status {
+                VpnStatus::Connected => {
+                    start_disconnect(false);
+                }
+                VpnStatus::Disconnected | VpnStatus::Error(_) => {
+                    let node = state.borrow().selected_node.clone();
+                    let Some(node) = node else {
+                        toast_overlay
+                            .add_toast(adw::Toast::new(tr_curr.toast_select_server_first()));
+                        return;
+                    };
+
+                    transition_vpn_status(&state, VpnStatus::Connecting, &status_widgets);
+
+                    let (http_port, socks_port, enable_sys_proxy, xray) = {
+                        let st = state.borrow();
+                        (
+                            st.config.http_port,
+                            st.config.socks_port,
+                            st.config.enable_system_proxy,
+                            st.xray.clone(),
+                        )
+                    };
+                    let node_name = node.name.clone();
+                    let event_tx = event_tx.clone();
+
+                    crate::tokio_rt().spawn_blocking(move || {
+                        match xray.start(&node, http_port, socks_port) {
+                            Ok(run_id) => {
+                                if enable_sys_proxy {
+                                    if let Err(e) = set_system_proxy(http_port, socks_port) {
+                                        warn!(target: "ui", "System proxy setup failed: {}", e);
+                                    }
+                                }
+                                let _ = event_tx.send_blocking(UiEvent::ConnectFinished {
+                                    run_id,
+                                    node_name,
+                                    result: Ok(()),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send_blocking(UiEvent::ConnectFinished {
+                                    run_id: 0,
+                                    node_name,
+                                    result: Err(e),
+                                });
+                            }
+                        }
+                    });
+                }
+                VpnStatus::Connecting | VpnStatus::Disconnecting => {
+                    debug!(target: "ui", "Ignoring VPN toggle while transition is in progress");
+                }
+            }
+        }
+    });
 
     // ==========================================
     // REBUILD SERVER LIST LOGIC
     // ==========================================
     let server_rows_map = Rc::new(RefCell::new(HashMap::<String, adw::ActionRow>::new()));
-    let server_rows_map_clone = server_rows_map.clone();
-    let servers_list_group_clone = servers_list_group.clone();
     let added_server_rows = Rc::new(RefCell::new(Vec::<gtk4::Widget>::new()));
-    let added_server_rows_clone = added_server_rows.clone();
-    let state_clone = state.clone();
-    let event_tx_rebuild = event_tx.clone();
-    let event_tx_ui = event_tx.clone();
-    let view_stack_clone = view_stack.clone();
 
-    let rebuild_server_list = Rc::new({
-        let event_tx_rebuild = event_tx_rebuild.clone();
+    type RebuildCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
+    let rebuild_server_list: RebuildCallback = Rc::new(RefCell::new(None));
+    let rebuild_fn: Rc<dyn Fn(&str)> = Rc::new({
+        let state = state.clone();
+        let servers_list_group = servers_list_group.clone();
+        let server_rows_map = server_rows_map.clone();
+        let added_server_rows = added_server_rows.clone();
         let active_server_row = active_server_row.clone();
         let sub_status_row = sub_status_row.clone();
+        let view_stack = view_stack.clone();
+        let start_disconnect = start_disconnect_action.clone();
+        let search_entry = search_entry.clone();
+        let rebuild_holder = rebuild_server_list.clone();
+
         move |filter: &str| {
-            let st = state_clone.borrow();
+            let st = state.borrow();
             let tr_curr = Tr::new(st.config.language);
-            let mut map = server_rows_map_clone.borrow_mut();
+            let mut map = server_rows_map.borrow_mut();
             map.clear();
 
-            for row in added_server_rows_clone.borrow_mut().drain(..) {
-                servers_list_group_clone.remove(&row);
+            for row in added_server_rows.borrow_mut().drain(..) {
+                servers_list_group.remove(&row);
             }
 
             let filter_lc = filter.to_lowercase();
@@ -941,7 +1266,7 @@ pub fn build_ui(app: &adw::Application) {
 
                 let row = adw::ActionRow::builder()
                     .title(&node.name)
-                    .subtitle(&tr_curr.server_location_sub(&node.location, &ping_str))
+                    .subtitle(tr_curr.server_location_sub(&node.location, &ping_str))
                     .activatable(true)
                     .build();
 
@@ -954,18 +1279,26 @@ pub fn build_ui(app: &adw::Application) {
                 }
 
                 let node_clone = node.clone();
-                let state_inner = state_clone.clone();
+                let state_inner = state.clone();
                 let active_server_row_inner = active_server_row.clone();
-                let view_stack_inner = view_stack_clone.clone();
-                let event_tx_inner = event_tx_rebuild.clone();
+                let view_stack_inner = view_stack.clone();
+                let start_disconnect_inner = start_disconnect.clone();
+                let search_entry_inner = search_entry.clone();
+                let rebuild_holder_inner = rebuild_holder.clone();
 
                 row.connect_activated(move |_| {
-                    {
+                    let (changed, needs_disconnect) = {
                         let mut st = state_inner.borrow_mut();
+                        let prev_id = st.selected_node.as_ref().map(|n| n.id.clone());
+                        let changed = prev_id.as_deref() != Some(node_clone.id.as_str());
                         st.selected_node = Some(node_clone.clone());
                         st.config.selected_node_id = Some(node_clone.id.clone());
                         save_settings(&st.config);
-                    }
+                        let active_tunnel =
+                            matches!(st.status, VpnStatus::Connected | VpnStatus::Connecting);
+                        (changed, changed && active_tunnel)
+                    };
+
                     let tr_inner = Tr::new(state_inner.borrow().config.language);
                     active_server_row_inner.set_title(&node_clone.name);
                     active_server_row_inner.set_subtitle(&tr_inner.server_active_sub(
@@ -973,11 +1306,27 @@ pub fn build_ui(app: &adw::Application) {
                         node_clone.server_port.unwrap_or(443),
                     ));
                     view_stack_inner.set_visible_child_name("dash");
-                    let _ = event_tx_inner.send_blocking(UiEvent::VpnStatusChanged(VpnStatus::Disconnected));
+
+                    if changed {
+                        info!(
+                            target: "ui",
+                            "Selected server: {} ({})",
+                            node_clone.name, node_clone.location
+                        );
+                        if let Some(ref rebuild) = *rebuild_holder_inner.borrow() {
+                            rebuild(search_entry_inner.text().as_str());
+                        }
+                    }
+
+                    if needs_disconnect {
+                        start_disconnect_inner(true);
+                    }
                 });
 
-                servers_list_group_clone.add(&row);
-                added_server_rows_clone.borrow_mut().push(row.clone().upcast());
+                servers_list_group.add(&row);
+                added_server_rows
+                    .borrow_mut()
+                    .push(row.clone().upcast());
                 map.insert(node.id.clone(), row);
             }
 
@@ -996,11 +1345,12 @@ pub fn build_ui(app: &adw::Application) {
                     .title(tr_curr.no_servers_found())
                     .subtitle(tr_curr.try_different_query())
                     .build();
-                servers_list_group_clone.add(&empty_row);
-                added_server_rows_clone.borrow_mut().push(empty_row.upcast());
+                servers_list_group.add(&empty_row);
+                added_server_rows.borrow_mut().push(empty_row.upcast());
             }
         }
     });
+    *rebuild_server_list.borrow_mut() = Some(rebuild_fn.clone());
 
     change_server_btn.connect_clicked({
         let view_stack = view_stack.clone();
@@ -1009,8 +1359,22 @@ pub fn build_ui(app: &adw::Application) {
         }
     });
 
+    active_server_row.connect_activated({
+        let view_stack = view_stack.clone();
+        move |_| {
+            view_stack.set_visible_child_name("servers");
+        }
+    });
+
+    dash_device_row.connect_activated({
+        let view_stack = view_stack.clone();
+        move |_| {
+            view_stack.set_visible_child_name("account");
+        }
+    });
+
     search_entry.connect_search_changed({
-        let rebuild = rebuild_server_list.clone();
+        let rebuild = rebuild_fn.clone();
         move |entry| {
             rebuild(entry.text().as_str());
         }
@@ -1020,20 +1384,30 @@ pub fn build_ui(app: &adw::Application) {
         let state = state.clone();
         move |switch| {
             let active = switch.is_active();
-            let mut st = state.borrow_mut();
-            st.config.enable_system_proxy = active;
-            save_settings(&st.config);
-            if st.status == VpnStatus::Connected {
-                if active {
-                    set_system_proxy(st.config.http_port, st.config.socks_port);
-                } else {
-                    disable_system_proxy();
-                }
+            let (is_connected, http_port, socks_port) = {
+                let mut st = state.borrow_mut();
+                st.config.enable_system_proxy = active;
+                save_settings(&st.config);
+                (
+                    st.status == VpnStatus::Connected,
+                    st.config.http_port,
+                    st.config.socks_port,
+                )
+            };
+            info!(target: "ui", "System proxy preference changed: enabled={}", active);
+            if is_connected {
+                crate::tokio_rt().spawn_blocking(move || {
+                    if active {
+                        let _ = set_system_proxy(http_port, socks_port);
+                    } else {
+                        let _ = disable_system_proxy();
+                    }
+                });
             }
         }
     });
 
-    // Language switch button handler
+    // Language switch button
     lang_btn.connect_clicked({
         let state = state.clone();
         let event_tx = event_tx.clone();
@@ -1058,11 +1432,23 @@ pub fn build_ui(app: &adw::Application) {
         let event_tx = event_tx.clone();
         let toast_overlay = toast_overlay.clone();
         move || {
-            let url = state.borrow().config.subscription_url.clone();
-            if url.trim().is_empty() {
+            let (url, already_fetching, lang) = {
+                let mut st = state.borrow_mut();
+                if st.is_fetching_sub {
+                    return;
+                }
+                let url = st.config.subscription_url.clone();
+                if url.trim().is_empty() {
+                    return;
+                }
+                st.is_fetching_sub = true;
+                (url, false, st.config.language)
+            };
+            if already_fetching {
                 return;
             }
-            let tr_curr = Tr::new(state.borrow().config.language);
+
+            let tr_curr = Tr::new(lang);
             let event_tx = event_tx.clone();
             toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_refreshing_servers()));
 
@@ -1075,21 +1461,15 @@ pub fn build_ui(app: &adw::Application) {
 
     fetch_sub_btn.connect_clicked({
         let fetch_sub = fetch_sub_action.clone();
-        move |_| {
-            fetch_sub();
-        }
+        move |_| fetch_sub()
     });
     refresh_servers_btn.connect_clicked({
         let fetch_sub = fetch_sub_action.clone();
-        move |_| {
-            fetch_sub();
-        }
+        move |_| fetch_sub()
     });
     fetch_sub_row.connect_activated({
         let fetch_sub = fetch_sub_action.clone();
-        move |_| {
-            fetch_sub();
-        }
+        move |_| fetch_sub()
     });
 
     sub_entry_row.connect_apply({
@@ -1102,101 +1482,69 @@ pub fn build_ui(app: &adw::Application) {
                 st.config.subscription_url = text;
                 save_settings(&st.config);
             }
+            info!(target: "ui", "Updated subscription URL; refreshing server list");
             fetch_sub();
         }
     });
 
-    // Send OTP Code Action
-    let send_otp_action = Rc::new({
-        let email_entry = email_entry.clone();
-        let event_tx = event_tx.clone();
-        let send_otp_spinner = send_otp_spinner.clone();
-        let send_otp_btn = send_otp_btn.clone();
+    // Browser Sign-In Actions
+    let open_url_action = Rc::new({
         let toast_overlay = toast_overlay.clone();
         let state = state.clone();
-
-        move || {
+        move |url: &'static str| {
             let tr_curr = Tr::new(state.borrow().config.language);
-            let email = email_entry.text().to_string();
-            if email.trim().is_empty() {
-                toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_enter_email()));
-                return;
+            match open_in_browser(url) {
+                Ok(()) => toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_browser_opened())),
+                Err(e) => toast_overlay.add_toast(adw::Toast::new(&e)),
             }
-
-            send_otp_spinner.set_visible(true);
-            send_otp_spinner.set_spinning(true);
-            send_otp_btn.set_sensitive(false);
-            toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_sending_code()));
-
-            let event_tx = event_tx.clone();
-            crate::tokio_rt().spawn(async move {
-                let res = send_otp_code(&email).await;
-                let _ = event_tx.send(UiEvent::OtpSent(res)).await;
-            });
         }
     });
 
-    send_otp_btn.connect_clicked({
-        let send = send_otp_action.clone();
-        move |_| {
-            send();
-        }
+    open_login_btn.connect_clicked({
+        let open_url = open_url_action.clone();
+        move |_| open_url(HIROVPN_LOGIN_URL)
     });
-    send_otp_row.connect_activated({
-        let send = send_otp_action.clone();
-        move |_| {
-            send();
-        }
+    browser_login_row.connect_activated({
+        let open_url = open_url_action.clone();
+        move |_| open_url(HIROVPN_LOGIN_URL)
+    });
+    open_account_btn.connect_clicked({
+        let open_url = open_url_action.clone();
+        move |_| open_url(HIROVPN_ACCOUNT_URL)
+    });
+    browser_account_row.connect_activated({
+        let open_url = open_url_action.clone();
+        move |_| open_url(HIROVPN_ACCOUNT_URL)
     });
 
-    // Verify OTP Code Action
-    let verify_otp_action = Rc::new({
-        let email_entry = email_entry.clone();
-        let code_entry = code_entry.clone();
-        let event_tx = event_tx.clone();
-        let verify_spinner = verify_spinner.clone();
-        let verify_btn = verify_btn.clone();
-        let toast_overlay = toast_overlay.clone();
+    paste_sub_btn.connect_clicked({
         let state = state.clone();
-
-        move || {
-            let tr_curr = Tr::new(state.borrow().config.language);
-            let email = email_entry.text().to_string();
-            let code = code_entry.text().to_string();
-
-            if code.trim().is_empty() {
-                toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_enter_code()));
-                return;
+        let sub_entry_row = sub_entry_row.clone();
+        let toast_overlay = toast_overlay.clone();
+        let fetch_sub = fetch_sub_action.clone();
+        move |_| {
+            if let Some(display) = gdk4::Display::default() {
+                let state = state.clone();
+                let sub_entry_row = sub_entry_row.clone();
+                let toast_overlay = toast_overlay.clone();
+                let fetch_sub = fetch_sub.clone();
+                display.clipboard().read_text_async(gio::Cancellable::NONE, move |res| {
+                    let tr_curr = Tr::new(state.borrow().config.language);
+                    if let Ok(Some(text)) = res {
+                        if let Some(sub_url) = extract_subscription_from_text(&text) {
+                            sub_entry_row.set_text(&sub_url);
+                            {
+                                let mut st = state.borrow_mut();
+                                st.config.subscription_url = sub_url;
+                                save_settings(&st.config);
+                            }
+                            fetch_sub();
+                            return;
+                        }
+                    }
+                    toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_clipboard_no_link()));
+                });
             }
-
-            verify_spinner.set_visible(true);
-            verify_spinner.set_spinning(true);
-            verify_btn.set_sensitive(false);
-            toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_verifying_code()));
-
-            let event_tx = event_tx.clone();
-            crate::tokio_rt().spawn(async move {
-                let res = verify_otp_code(&email, &code).await;
-                let _ = event_tx
-                    .send(UiEvent::OtpVerified {
-                        result: res,
-                        email,
-                    })
-                    .await;
-            });
-        }
-    });
-
-    verify_btn.connect_clicked({
-        let verify = verify_otp_action.clone();
-        move |_| {
-            verify();
-        }
-    });
-    verify_code_row.connect_activated({
-        let verify = verify_otp_action.clone();
-        move |_| {
-            verify();
         }
     });
 
@@ -1225,12 +1573,32 @@ pub fn build_ui(app: &adw::Application) {
         let event_tx = event_tx.clone();
         let toast_overlay = toast_overlay.clone();
         move |_| {
-            let tr_curr = Tr::new(state.borrow().config.language);
-            let servers = state.borrow().servers.clone();
+            let (tr_curr, servers) = {
+                let mut st = state.borrow_mut();
+                let tr_curr = Tr::new(st.config.language);
+                if st.pending_pings > 0 {
+                    return;
+                }
+                if st.servers.is_empty() {
+                    toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_empty_servers()));
+                    return;
+                }
+                let pingable: Vec<ServerNode> = st
+                    .servers
+                    .iter()
+                    .filter(|n| n.server_address.is_some() && n.server_port.is_some())
+                    .cloned()
+                    .collect();
+                st.pending_pings = pingable.len();
+                (tr_curr, pingable)
+            };
+
             if servers.is_empty() {
                 toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_empty_servers()));
                 return;
             }
+
+            info!(target: "ping", "Starting TCP latency check for {} servers...", servers.len());
             toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_pinging()));
 
             for node in servers {
@@ -1271,58 +1639,13 @@ pub fn build_ui(app: &adw::Application) {
         let logs_buffer = logs_buffer.clone();
         move |_| {
             logs_buffer.set_text("");
+            info!(target: "ui", "Logs buffer cleared");
         }
     });
 
-    // Connect / Disconnect button click
     connect_btn.connect_clicked({
-        let state = state.clone();
-        let event_tx = event_tx.clone();
-        let toast_overlay = toast_overlay.clone();
-
-        move |_| {
-            let current_status = state.borrow().status.clone();
-            let tr_curr = Tr::new(state.borrow().config.language);
-            match current_status {
-                VpnStatus::Connected => {
-                    info!("Disconnecting VPN by user request");
-                    let _ = event_tx.send_blocking(UiEvent::VpnStatusChanged(VpnStatus::Disconnecting));
-                    state.borrow_mut().xray.stop();
-                    disable_system_proxy();
-                    let _ = event_tx.send_blocking(UiEvent::VpnStatusChanged(VpnStatus::Disconnected));
-                    toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_vpn_disconnected()));
-                }
-                VpnStatus::Disconnected | VpnStatus::Error(_) => {
-                    let node = state.borrow().selected_node.clone();
-                    let Some(node) = node else {
-                        toast_overlay.add_toast(adw::Toast::new(tr_curr.toast_select_server_first()));
-                        return;
-                    };
-
-                    let _ = event_tx.send_blocking(UiEvent::VpnStatusChanged(VpnStatus::Connecting));
-                    let (http_port, socks_port, enable_sys_proxy) = {
-                        let cfg = &state.borrow().config;
-                        (cfg.http_port, cfg.socks_port, cfg.enable_system_proxy)
-                    };
-
-                    match state.borrow_mut().xray.start(&node, http_port, socks_port) {
-                        Ok(()) => {
-                            if enable_sys_proxy {
-                                set_system_proxy(http_port, socks_port);
-                            }
-                            let _ = event_tx.send_blocking(UiEvent::VpnStatusChanged(VpnStatus::Connected));
-                            toast_overlay.add_toast(adw::Toast::new(&tr_curr.toast_connected_to(&node.name)));
-                        }
-                        Err(e) => {
-                            error!("Failed to start Xray core: {}", e);
-                            let _ = event_tx.send_blocking(UiEvent::VpnStatusChanged(VpnStatus::Error(e.clone())));
-                            toast_overlay.add_toast(adw::Toast::new(&tr_curr.toast_start_error(&e)));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        let toggle = toggle_vpn_action.clone();
+        move |_| toggle()
     });
 
     // ==========================================
@@ -1332,37 +1655,26 @@ pub fn build_ui(app: &adw::Application) {
         let state = state.clone();
         let window = window.clone();
         let active_server_row = active_server_row.clone();
-        let status_badge = status_badge.clone();
-        let hero_status_title = hero_status_title.clone();
-        let hero_status_desc = hero_status_desc.clone();
-        let hero_icon = hero_icon.clone();
-        let connect_btn = connect_btn.clone();
-        let connect_btn_label = connect_btn_label.clone();
-        let connect_spinner = connect_spinner.clone();
-        let rebuild_server_list = rebuild_server_list.clone();
-        let logs_buffer = logs_buffer.clone();
+        let status_widgets = status_widgets.clone();
+        let rebuild_fn = rebuild_fn.clone();
         let search_entry = search_entry.clone();
         let toast_overlay = toast_overlay.clone();
         let lang_btn = lang_btn.clone();
 
         let profile_frame = profile_frame.clone();
-        let profile_email_lbl = profile_email_lbl.clone();
         let profile_status_lbl = profile_status_lbl.clone();
         let logout_btn = logout_btn.clone();
         let login_group = login_group.clone();
-        let send_otp_spinner = send_otp_spinner.clone();
-        let send_otp_btn = send_otp_btn.clone();
-        let send_otp_row = send_otp_row.clone();
-        let code_entry = code_entry.clone();
-        let verify_code_row = verify_code_row.clone();
-        let verify_spinner = verify_spinner.clone();
-        let verify_btn = verify_btn.clone();
+        let browser_login_row = browser_login_row.clone();
+        let open_login_btn = open_login_btn.clone();
+        let browser_account_row = browser_account_row.clone();
+        let open_account_btn = open_account_btn.clone();
+        let paste_sub_btn = paste_sub_btn.clone();
         let sub_entry_row = sub_entry_row.clone();
         let sub_pref_group = sub_pref_group.clone();
         let fetch_sub_row = fetch_sub_row.clone();
         let fetch_sub_btn = fetch_sub_btn.clone();
         let sub_status_row = sub_status_row.clone();
-        let fetch_sub_action = fetch_sub_action.clone();
 
         let page_dash = page_dash.clone();
         let page_servers = page_servers.clone();
@@ -1394,150 +1706,190 @@ pub fn build_ui(app: &adw::Application) {
         let p_mac = p_mac.clone();
         let p_tv = p_tv.clone();
         let p_appletv = p_appletv.clone();
-        let app = app.clone();
+        let plan_group = plan_group.clone();
+        let plan_combo = plan_combo.clone();
+        let plan_features_row = plan_features_row.clone();
+        let toggle_vpn_action = toggle_vpn_action.clone();
 
         glib::spawn_future_local(async move {
             while let Ok(event) = event_rx.recv().await {
                 let tr = Tr::new(state.borrow().config.language);
                 match event {
-                    UiEvent::Log(line) => {
-                        let mut end = logs_buffer.end_iter();
-                        logs_buffer.insert(&mut end, &format!("{}\n", line));
-                    }
-                    UiEvent::SubscriptionFetched(res) => match res {
-                        Ok(sub_data) => {
-                            let count = sub_data.nodes.len();
-                            let dl_bytes = sub_data.download_bytes;
-                            let exp_ts = sub_data.expire_timestamp;
+                    UiEvent::SubscriptionFetched(res) => {
+                        state.borrow_mut().is_fetching_sub = false;
+                        match res {
+                            Ok(sub_data) => {
+                                let count = sub_data.nodes.len();
+                                let dl_bytes = sub_data.download_bytes;
+                                let exp_ts = sub_data.expire_timestamp;
 
-                            {
-                                let mut st = state.borrow_mut();
-                                st.servers = sub_data.nodes.clone();
-                                st.sub_data = Some(sub_data);
+                                {
+                                    let mut st = state.borrow_mut();
+                                    st.servers = sub_data.nodes.clone();
+                                    st.sub_data = Some(sub_data);
 
-                                let found = if let Some(ref sel_id) = st.config.selected_node_id {
-                                    st.servers.iter().find(|n| &n.id == sel_id).cloned()
-                                } else {
-                                    None
-                                };
+                                    let found = if let Some(ref sel_id) = st.config.selected_node_id
+                                    {
+                                        st.servers.iter().find(|n| &n.id == sel_id).cloned()
+                                    } else {
+                                        None
+                                    };
 
-                                st.selected_node = found.or_else(|| st.servers.first().cloned());
-                                if let Some(ref sel) = st.selected_node {
-                                    st.config.selected_node_id = Some(sel.id.clone());
+                                    st.selected_node = found.or_else(|| st.servers.first().cloned());
+                                    if let Some(ref sel) = st.selected_node {
+                                        st.config.selected_node_id = Some(sel.id.clone());
+                                    }
+                                    st.config.download_bytes = dl_bytes;
+                                    st.config.expire_timestamp = exp_ts;
                                     save_settings(&st.config);
                                 }
-                            }
 
-                            if let Some(ref sel) = state.borrow().selected_node {
-                                active_server_row.set_title(&sel.name);
-                                active_server_row.set_subtitle(&tr.server_active_sub(
-                                    &sel.location,
-                                    sel.server_port.unwrap_or(443),
+                                if let Some(ref sel) = state.borrow().selected_node {
+                                    active_server_row.set_title(&sel.name);
+                                    active_server_row.set_subtitle(&tr.server_active_sub(
+                                        &sel.location,
+                                        sel.server_port.unwrap_or(443),
+                                    ));
+                                }
+
+                                sub_status_row.set_subtitle(&tr.subscription_info_formatted(
+                                    count, dl_bytes, exp_ts,
                                 ));
-                            }
-
-                            sub_status_row.set_subtitle(&tr.subscription_info_formatted(count, dl_bytes, exp_ts));
-                            rebuild_server_list(search_entry.text().as_str());
-                            toast_overlay.add_toast(adw::Toast::new(&tr.toast_servers_loaded(count)));
-
-                            let mut end = logs_buffer.end_iter();
-                            logs_buffer.insert(
-                                &mut end,
-                                &format!(
-                                    "[INFO] Subscription synchronized: {} nodes loaded. Traffic downloaded: {}\n",
+                                rebuild_fn(search_entry.text().as_str());
+                                toast_overlay
+                                    .add_toast(adw::Toast::new(&tr.toast_servers_loaded(count)));
+                                info!(
+                                    target: "ui",
+                                    "Server list updated: {} nodes (traffic: {})",
                                     count,
-                                    crate::i18n::format_bytes(dl_bytes)
-                                ),
-                            );
+                                    format_bytes(dl_bytes)
+                                );
+                            }
+                            Err(e) => {
+                                error!(target: "ui", "Subscription refresh failed: {}", e);
+                                toast_overlay
+                                    .add_toast(adw::Toast::new(&tr.toast_update_error(&e)));
+                            }
                         }
-                        Err(e) => {
-                            toast_overlay.add_toast(adw::Toast::new(&tr.toast_update_error(&e)));
-                            let mut end = logs_buffer.end_iter();
-                            logs_buffer.insert(&mut end, &format!("[ERROR] Subscription fetch failed: {}\n", e));
-                        }
-                    },
+                    }
                     UiEvent::PingUpdated { node_id, ping_ms } => {
-                        {
+                        let remaining = {
                             let mut st = state.borrow_mut();
                             if let Some(node) = st.servers.iter_mut().find(|n| n.id == node_id) {
                                 node.ping_ms = ping_ms;
                             }
-                        }
+                            if st.pending_pings > 0 {
+                                st.pending_pings -= 1;
+                            }
+                            st.pending_pings
+                        };
                         if let Some(row) = server_rows_map.borrow().get(&node_id) {
-                            if let Some(node) = state.borrow().servers.iter().find(|n| n.id == node_id) {
+                            if let Some(node) =
+                                state.borrow().servers.iter().find(|n| n.id == node_id)
+                            {
                                 let ping_str = match ping_ms {
                                     Some(ms) => format!("⚡ {} ms", ms),
                                     None => "⏱ Timeout".to_string(),
                                 };
-                                row.set_subtitle(&tr.server_location_sub(&node.location, &ping_str));
+                                row.set_subtitle(
+                                    &tr.server_location_sub(&node.location, &ping_str),
+                                );
                             }
                         }
-                    }
-                    UiEvent::OtpSent(res) => {
-                        send_otp_spinner.set_visible(false);
-                        send_otp_spinner.set_spinning(false);
-                        send_otp_btn.set_sensitive(true);
-
-                        match res {
-                            Ok(()) => {
-                                code_entry.set_visible(true);
-                                verify_code_row.set_visible(true);
-                                toast_overlay.add_toast(adw::Toast::new(tr.toast_code_sent()));
-                                let mut end = logs_buffer.end_iter();
-                                logs_buffer.insert(&mut end, "[INFO] Verification OTP code sent to user email.\n");
-                            }
-                            Err(e) => {
-                                toast_overlay.add_toast(adw::Toast::new(&format!("Error: {}", e)));
-                                let mut end = logs_buffer.end_iter();
-                                logs_buffer.insert(&mut end, &format!("[ERROR] Failed to send OTP code: {}\n", e));
-                            }
+                        if remaining == 0 {
+                            info!(target: "ping", "Completed TCP latency check for all servers");
                         }
                     }
-                    UiEvent::OtpVerified { result, email } => {
-                        verify_spinner.set_visible(false);
-                        verify_spinner.set_spinning(false);
-                        verify_btn.set_sensitive(true);
+                    UiEvent::ConnectFinished {
+                        run_id,
+                        node_name,
+                        result,
+                    } => {
+                        let still_connecting =
+                            state.borrow().status == VpnStatus::Connecting;
+                        if !still_connecting {
+                            if result.is_ok() {
+                                warn!(target: "ui", "Connect completed after cancellation; stopping Xray");
+                                let xray = state.borrow().xray.clone();
+                                crate::tokio_rt().spawn_blocking(move || {
+                                    xray.stop();
+                                });
+                            }
+                            continue;
+                        }
 
                         match result {
-                            Ok((cookies, sub_url_opt)) => {
-                                {
-                                    let mut st = state.borrow_mut();
-                                    st.config.is_authenticated = true;
-                                    st.config.auth_email = Some(email.clone());
-                                    st.config.auth_cookies = Some(cookies);
-                                    if let Some(ref sub) = sub_url_opt {
-                                        st.config.subscription_url = sub.clone();
-                                    }
-                                    save_settings(&st.config);
-                                }
-
-                                profile_email_lbl.set_label(&email);
-                                profile_frame.set_visible(true);
-                                login_group.set_visible(false);
-
-                                if let Some(sub) = sub_url_opt {
-                                    sub_entry_row.set_text(&sub);
-                                    fetch_sub_action();
-                                }
-
-                                toast_overlay.add_toast(adw::Toast::new(&tr.toast_welcome(&email)));
-                                let mut end = logs_buffer.end_iter();
-                                logs_buffer.insert(&mut end, &format!("[INFO] User authenticated successfully: {}\n", email));
+                            Ok(()) => {
+                                state.borrow_mut().active_run_id = Some(run_id);
+                                transition_vpn_status(
+                                    &state,
+                                    VpnStatus::Connected,
+                                    &status_widgets,
+                                );
+                                toast_overlay.add_toast(adw::Toast::new(
+                                    &tr.toast_connected_to(&node_name),
+                                ));
+                                info!(target: "ui", "VPN connected via '{}'", node_name);
                             }
                             Err(e) => {
-                                toast_overlay.add_toast(adw::Toast::new(&tr.toast_login_error(&e)));
-                                let mut end = logs_buffer.end_iter();
-                                logs_buffer.insert(&mut end, &format!("[ERROR] Authentication failed: {}\n", e));
+                                state.borrow_mut().active_run_id = None;
+                                error!(target: "ui", "Failed to start Xray core: {}", e);
+                                transition_vpn_status(
+                                    &state,
+                                    VpnStatus::Error(e.clone()),
+                                    &status_widgets,
+                                );
+                                toast_overlay
+                                    .add_toast(adw::Toast::new(&tr.toast_start_error(&e)));
                             }
+                        }
+                    }
+                    UiEvent::DisconnectFinished { node_switched } => {
+                        state.borrow_mut().active_run_id = None;
+                        transition_vpn_status(
+                            &state,
+                            VpnStatus::Disconnected,
+                            &status_widgets,
+                        );
+                        if !node_switched {
+                            toast_overlay
+                                .add_toast(adw::Toast::new(tr.toast_vpn_disconnected()));
+                        }
+                        info!(target: "ui", "VPN disconnected cleanly");
+                    }
+                    UiEvent::XrayCrashed { run_id, reason } => {
+                        let (is_active, disable_proxy) = {
+                            let mut st = state.borrow_mut();
+                            let matches_run = st.active_run_id == Some(run_id)
+                                && matches!(
+                                    st.status,
+                                    VpnStatus::Connected | VpnStatus::Connecting
+                                );
+                            if matches_run {
+                                st.active_run_id = None;
+                            }
+                            (matches_run, st.config.enable_system_proxy)
+                        };
+
+                        if is_active {
+                            if disable_proxy {
+                                crate::tokio_rt().spawn_blocking(move || {
+                                    let _ = disable_system_proxy();
+                                });
+                            }
+                            transition_vpn_status(
+                                &state,
+                                VpnStatus::Error(reason.clone()),
+                                &status_widgets,
+                            );
+                            toast_overlay
+                                .add_toast(adw::Toast::new(&tr.toast_start_error(&reason)));
                         }
                     }
                     UiEvent::LoggedOut => {
                         profile_frame.set_visible(false);
                         login_group.set_visible(true);
-                        code_entry.set_visible(false);
-                        verify_code_row.set_visible(false);
-                        let mut end = logs_buffer.end_iter();
-                        logs_buffer.insert(&mut end, "[INFO] User signed out from HiroVPN account.\n");
+                        info!(target: "ui", "Signed out from HiroVPN account");
                     }
                     UiEvent::LanguageChanged(lang) => {
                         let tr_new = Tr::new(lang);
@@ -1568,7 +1920,9 @@ pub fn build_ui(app: &adw::Application) {
                             state.borrow().config.connected_devices,
                             state.borrow().config.max_devices,
                         ));
-                        dash_device_row.set_subtitle(&tr_new.devices_count_desc(state.borrow().config.max_devices));
+                        dash_device_row.set_subtitle(
+                            &tr_new.devices_count_desc(state.borrow().config.max_devices),
+                        );
 
                         plan_group.set_title(tr_new.plans_section_title());
                         plan_group.set_description(Some(tr_new.plans_section_desc()));
@@ -1583,7 +1937,9 @@ pub fn build_ui(app: &adw::Application) {
                         plan_features_row.set_title(cur_plan.features(lang));
 
                         account_devices_group.set_title(tr_new.devices_section());
-                        account_devices_group.set_description(Some(&tr_new.devices_count_desc(state.borrow().config.max_devices)));
+                        account_devices_group.set_description(Some(
+                            &tr_new.devices_count_desc(state.borrow().config.max_devices),
+                        ));
                         total_devices_row.set_title(&tr_new.devices_count_title(
                             state.borrow().config.connected_devices,
                             state.borrow().config.max_devices,
@@ -1612,22 +1968,23 @@ pub fn build_ui(app: &adw::Application) {
 
                         search_entry.set_placeholder_text(Some(tr_new.search_placeholder()));
                         ping_all_btn.set_tooltip_text(Some(tr_new.tooltip_ping_all()));
-                        refresh_servers_btn.set_tooltip_text(Some(tr_new.tooltip_refresh_servers()));
+                        refresh_servers_btn
+                            .set_tooltip_text(Some(tr_new.tooltip_refresh_servers()));
                         servers_list_group.set_title(tr_new.available_servers());
-                        servers_list_group.set_description(Some(tr_new.available_servers_desc()));
+                        servers_list_group
+                            .set_description(Some(tr_new.available_servers_desc()));
 
                         profile_status_lbl.set_label(tr_new.account_active());
                         logout_btn.set_label(tr_new.btn_logout());
                         login_group.set_title(tr_new.account_title());
                         login_group.set_description(Some(tr_new.login_desc()));
-                        email_entry.set_title(tr_new.email_label());
-                        send_otp_row.set_title(tr_new.send_code_row());
-                        send_otp_row.set_subtitle(tr_new.send_code_subtitle());
-                        send_otp_btn.set_label(tr_new.btn_get_code());
-                        code_entry.set_title(tr_new.otp_code_label());
-                        verify_code_row.set_title(tr_new.verify_login_row());
-                        verify_code_row.set_subtitle(tr_new.verify_login_subtitle());
-                        verify_btn.set_label(tr_new.btn_sign_in());
+                        browser_login_row.set_title(tr_new.browser_login_row());
+                        browser_login_row.set_subtitle(tr_new.browser_login_subtitle());
+                        open_login_btn.set_label(tr_new.btn_open_browser());
+                        browser_account_row.set_title(tr_new.browser_account_row());
+                        browser_account_row.set_subtitle(tr_new.browser_account_subtitle());
+                        open_account_btn.set_label(tr_new.btn_open_browser());
+                        paste_sub_btn.set_tooltip_text(Some(tr_new.tooltip_paste_sub()));
 
                         sub_pref_group.set_title(tr_new.sub_section_title());
                         sub_pref_group.set_description(Some(tr_new.sub_section_desc()));
@@ -1641,14 +1998,16 @@ pub fn build_ui(app: &adw::Application) {
                         copy_logs_btn.set_label(tr_new.btn_copy());
                         clear_logs_btn.set_label(tr_new.btn_clear());
 
-                        rebuild_server_list(search_entry.text().as_str());
+                        rebuild_fn(search_entry.text().as_str());
 
-                        // Refresh status badge & hero based on current status
-                        let cur_stat = state.borrow().status.clone();
-                        let _ = event_tx_ui.send_blocking(UiEvent::VpnStatusChanged(cur_stat));
+                        // Re-translate status UI without triggering notifications
+                        {
+                            let st = state.borrow();
+                            let srv_name = st.selected_node.as_ref().map(|n| n.name.as_str());
+                            render_status_ui(&st.status, srv_name, &tr_new, &status_widgets, &st.tray);
+                        }
 
-                        let mut end = logs_buffer.end_iter();
-                        logs_buffer.insert(&mut end, &format!("[INFO] Language switched to {:?}\n", lang));
+                        info!(target: "ui", "UI language switched to {:?}", lang);
                     }
                     UiEvent::DevicesUpdated => {
                         let st = state.borrow();
@@ -1657,7 +2016,8 @@ pub fn build_ui(app: &adw::Application) {
                             st.config.connected_devices,
                             st.config.max_devices,
                         ));
-                        dash_device_row.set_subtitle(&tr_curr.devices_count_desc(st.config.max_devices));
+                        dash_device_row
+                            .set_subtitle(&tr_curr.devices_count_desc(st.config.max_devices));
                         total_devices_row.set_title(&tr_curr.devices_count_title(
                             st.config.connected_devices,
                             st.config.max_devices,
@@ -1668,122 +2028,33 @@ pub fn build_ui(app: &adw::Application) {
                         ));
                         rebuild_device_rows();
                     }
-                    UiEvent::VpnStatusChanged(new_status) => {
-                        state.borrow_mut().status = new_status.clone();
-                        match new_status {
-                            VpnStatus::Disconnected => {
-                                state.borrow().tray.set_status(false);
-
-                                let notif = gio::Notification::new(tr.notif_disconnected_title());
-                                notif.set_body(Some(tr.notif_disconnected_body()));
-                                let icon = gio::ThemedIcon::new("app.hirovpn.client-disconnected-symbolic");
-                                notif.set_icon(&icon);
-                                app.send_notification(Some("hirovpn-connection-status"), &notif);
-
-                                status_badge.set_label(tr.status_disconnected());
-                                status_badge.set_css_classes(&["caption", "dim-label"]);
-
-                                hero_icon.set_icon_name(Some("app.hirovpn.client-disconnected-symbolic"));
-                                hero_icon.set_css_classes(&["error"]);
-
-                                hero_status_title.set_label(tr.hero_ready());
-                                hero_status_desc.set_label(tr.hero_ready_desc());
-
-                                connect_spinner.set_visible(false);
-                                connect_spinner.set_spinning(false);
-
-                                connect_btn_label.set_label(tr.btn_connect());
-                                connect_btn.set_css_classes(&["pill", "suggested-action"]);
-                            }
-                            VpnStatus::Connecting => {
-                                status_badge.set_label(tr.status_connecting());
-                                status_badge.set_css_classes(&["caption", "accent"]);
-
-                                hero_status_title.set_label(tr.hero_connecting());
-                                hero_status_desc.set_label(tr.hero_connecting_desc());
-
-                                connect_spinner.set_visible(true);
-                                connect_spinner.set_spinning(true);
-
-                                connect_btn_label.set_label(tr.status_connecting());
-                            }
-                            VpnStatus::Connected => {
-                                state.borrow().tray.set_status(true);
-
-                                let srv_name = state
-                                    .borrow()
-                                    .selected_node
-                                    .as_ref()
-                                    .map(|n| n.name.clone())
-                                    .unwrap_or_else(|| "Server".to_string());
-
-                                let notif = gio::Notification::new(tr.notif_connected_title());
-                                notif.set_body(Some(&tr.notif_connected_body(&srv_name)));
-                                let icon = gio::ThemedIcon::new("app.hirovpn.client-connected-symbolic");
-                                notif.set_icon(&icon);
-                                app.send_notification(Some("hirovpn-connection-status"), &notif);
-
-                                status_badge.set_label(tr.status_connected());
-                                status_badge.set_css_classes(&["caption", "success"]);
-
-                                hero_icon.set_icon_name(Some("app.hirovpn.client-connected-symbolic"));
-                                hero_icon.set_css_classes(&["success"]);
-
-                                hero_status_title.set_label(tr.hero_connected());
-                                hero_status_desc.set_label(&tr.hero_connected_desc(&srv_name));
-
-                                connect_spinner.set_visible(false);
-                                connect_spinner.set_spinning(false);
-
-                                connect_btn_label.set_label(tr.btn_disconnect());
-                                connect_btn.set_css_classes(&["pill", "destructive-action"]);
-                            }
-                            VpnStatus::Disconnecting => {
-                                status_badge.set_label(tr.status_disconnecting());
-                                connect_spinner.set_visible(true);
-                                connect_spinner.set_spinning(true);
-                                connect_btn_label.set_label(tr.status_disconnecting());
-                            }
-                            VpnStatus::Error(err) => {
-                                state.borrow().tray.set_status(false);
-
-                                let notif = gio::Notification::new(tr.notif_error_title());
-                                notif.set_body(Some(&err));
-                                let icon = gio::ThemedIcon::new("app.hirovpn.client-disconnected-symbolic");
-                                notif.set_icon(&icon);
-                                app.send_notification(Some("hirovpn-connection-status"), &notif);
-
-                                status_badge.set_label(tr.status_error());
-                                status_badge.set_css_classes(&["caption", "error"]);
-
-                                hero_icon.set_icon_name(Some("app.hirovpn.client-disconnected-symbolic"));
-                                hero_icon.set_css_classes(&["error"]);
-
-                                hero_status_title.set_label(tr.hero_failed());
-                                hero_status_desc.set_label(&err);
-
-                                connect_spinner.set_visible(false);
-                                connect_spinner.set_spinning(false);
-
-                                connect_btn_label.set_label(tr.btn_retry());
-                                connect_btn.set_css_classes(&["pill", "suggested-action"]);
-                            }
-                        }
+                    UiEvent::TrayActivate => {
+                        window.present();
+                    }
+                    UiEvent::TrayToggle => {
+                        toggle_vpn_action();
                     }
                 }
             }
         });
     }
 
+    info!(target: "ui", "HiroVPN UI initialized");
     fetch_sub_action();
 
     window.connect_close_request({
         let state = state.clone();
         move |_| {
-            let mut st = state.borrow_mut();
+            info!(target: "ui", "Shutting down HiroVPN client...");
+            let st = state.borrow();
+            let was_active =
+                matches!(st.status, VpnStatus::Connected | VpnStatus::Connecting);
             st.xray.stop();
+            if was_active && st.config.enable_system_proxy {
+                let _ = disable_system_proxy();
+            }
             st.tray.stop();
-            disable_system_proxy();
+            crate::logger::detach_ui_sender();
             glib::Propagation::Proceed
         }
     });

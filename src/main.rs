@@ -1,5 +1,6 @@
 mod auth;
 mod i18n;
+mod logger;
 mod ping;
 mod settings;
 mod subscription;
@@ -25,12 +26,16 @@ pub fn tokio_rt() -> &'static tokio::runtime::Runtime {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    logger::init();
 
-    info!("Starting HiroVPN GTK4 / Libadwaita client...");
+    info!(
+        target: "app",
+        "Starting HiroVPN Linux client v{} (GTK4 + Libadwaita)",
+        env!("CARGO_PKG_VERSION")
+    );
 
-    // Initialize tokio runtime
     let _ = tokio_rt();
+    info!(target: "app", "Tokio async runtime initialized");
 
     let app = adw::Application::builder()
         .application_id("app.hirovpn.client")
